@@ -1,0 +1,7 @@
+google-cloud-bigquery>=3.30.0
+google-cloud-storage>=3.0.0
+pandas>=2.2.0
+pyarrow>=18.0.0
+scikit-learn>=1.6.0
+xgboost>=2.1.0
+joblib>=1.4.0

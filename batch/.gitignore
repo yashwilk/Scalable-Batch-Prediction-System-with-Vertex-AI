@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# macOS and Windows
+.DS_Store
+Thumbs.db
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Terraform variable values containing project details
+infrastructure/environments/*.auto.tfvars
+
+# Compiled pipelines
+pipeline/dist/
+pipeline/*.yaml
+pipeline/*.json
+
+# Python build output
+build/
+dist/
+*.egg-info/
+
+# Logs
+*.log
+
+# Local Google credentials
+service-account*.json
+credentials*.json
+application_default_credentials.json

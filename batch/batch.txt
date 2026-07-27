@@ -1,0 +1,1073 @@
+BigQuery: raw.orders
+      │
+      ▼
+Vertex AI Pipeline
+      │
+      ├── BigQuery feature query
+      │        │
+      │        ▼
+      │   BigQuery: batch_features
+      │
+      ├── Data validation
+      │
+      ├── Vertex AI Model Registry
+      │        │
+      │        ▼
+      ├── Vertex AI BatchPredictionJob
+      │
+      ▼
+BigQuery: batch_prediction_output
+      │
+      ├──► BigQuery: fraud_decisions
+      │
+      ├──► Pub/Sub: fraud-alerts
+      │
+      └──► Monitoring and reporting
+
+
+
+
+
+
+batch-fraud/
+│
+├── pipeline/
+│   ├── components.py
+│   ├── pipeline.py
+│   ├── compile_pipeline.py
+│   └── submit_pipeline.py
+│
+├── training/
+│   ├── train.py
+│   └── requirements.txt
+│
+├── sql/
+│   ├── create_features.sql
+│   └── create_decisions.sql
+│
+├── infrastructure/
+│   └── main.tf
+│
+├── tests/
+│   └── test_components.py
+│
+└── requirements.txt
+
+
+01_batch_order.sql Assume orders are already stored in BigQuery
+02_batch_decision.sql  The first pipeline component creates a table containing only the columns required by the model.
+
+
+
+pip install \
+  google-cloud-aiplatform \
+  google-cloud-bigquery \
+  kfp \
+  google-cloud-pipeline-components
+
+
+03_component
+
+
+
+
+Assume orders are already stored in BigQuery.
+CREATE TABLE IF NOT EXISTS `YOUR_PROJECT_ID.commerce.orders`
+(
+    order_id STRING NOT NULL,
+    customer_id STRING NOT NULL,
+    order_timestamp TIMESTAMP NOT NULL,
+    amount NUMERIC NOT NULL,
+    currency STRING,
+    billing_country STRING,
+    shipping_country STRING,
+    account_created_at TIMESTAMP,
+    device_id STRING,
+    payment_method STRING,
+    previous_orders INT64,
+    previous_declines INT64,
+    is_fraud INT64
+)
+PARTITION BY DATE(order_timestamp)
+CLUSTER BY customer_id, order_id;
+
+
+
+Create the final decisions table:
+CREATE TABLE IF NOT EXISTS
+`YOUR_PROJECT_ID.fraud_batch.fraud_decisions`
+(
+    alert_id STRING NOT NULL,
+    order_id STRING NOT NULL,
+    customer_id STRING NOT NULL,
+    fraud_probability FLOAT64 NOT NULL,
+    decision STRING NOT NULL,
+    prediction_date DATE NOT NULL,
+    created_at TIMESTAMP NOT NULL
+)
+PARTITION BY prediction_date
+CLUSTER BY decision, customer_id;
+
+
+
+gcloud pubsub topics create fraud-alerts
+gcloud pubsub subscriptions create fraud-alerts-test \
+    --topic=fraud-alerts
+
+
+
+
+====================================================================
+OVERVIEW: two workflows
+====================================================================
+
+TRAINING (Monthly / Weekly)
+
+  Historical Orders
+          |
+          v
+  build_training_dataset.py
+          |
+          v
+  fraud_training_dataset
+          |
+          v
+  train.py
+          |
+          v
+  evaluate.py
+          |
+          v
+  register_model.py
+          |
+          v
+  Vertex Model Registry
+
+
+Train model
+     ↓
+Evaluate on TEST
+     ↓
+Quality gates passed?
+     ├── No  → stop deployment
+     └── Yes → register model
+
+register_model
+Reads evaluation_report.json.
+Refuses registration unless evaluation passed.
+Verifies all model artifacts in GCS.
+Uploads the model to Vertex AI Model Registry.
+Supports creating the first model or adding a new version.
+Supports version aliases such as candidate and production.
+Writes registration.json
+
+24-run_custom_training.py is the Vertex AI component for customer training.
+25_training_pipeline.py creates a separate training pipeline rather than placing training inside the daily prediction pipeline.
+
+containers/training/Dockerfile: needed because run_custom_training.py launches the training code on a managed Vertex AI machine. The image packages the Python code and its dependencies.
+
+training_pipeline.py
+        ↓
+run_custom_training.py
+        ↓
+Vertex AI Custom Job
+        ↓
+Pull fraud-training:v1
+        ↓
+python -m training.train
+        ↓
+Read BigQuery training data
+        ↓
+Train model
+        ↓
+Write artifacts to GCS
+
+_24_trainigng_pipeline.py expects the docker image to be already built for train.py.
+This is built by cloudbuild/build_training_image.yaml.
+
+cloudbuild/build_training_image.yaml
+
+↓
+
+docker build
+
+↓
+
+Artifact Registry
+
+↓
+
+Ready for Vertex AI
+
+
+after building the image GitHub triggers the entire pipeline
+
+git push
+   ↓
+GitHub Actions
+   ├── Ruff
+   ├── Pyright
+   ├── pytest
+   └── security checks
+   ↓
+Cloud Build Trigger
+   ↓
+cloudbuild/build_training_image.yaml
+   ↓
+Build training Docker image
+   ↓
+Push image to Artifact Registry
+   ↓
+Vertex AI pipeline uses the image
+   ↓
+Train → Evaluate → Register model
+
+Git Push
+    ↓
+GitHub Actions
+    ↓
+Cloud Build
+    ↓
+Artifact Registry
+            │
+            ▼
+Vertex AI Pipeline
+    │
+    └── Training Pipeline
+            │
+            ├── run_custom_training
+            ├── run_model_evaluation
+            └── run_model_registration (created as a component from model_registry.py)
+                     │
+                     ▼
+             Vertex AI Model Registry
+
+Developer changes code
+        ↓
+Git push
+        ↓
+GitHub Actions
+        ├── Ruff
+        ├── Pyright
+        ├── pytest
+        └── Security checks
+        ↓
+Pull request merged into main
+        ↓
+Cloud Build trigger
+        ↓
+cloudbuild/build_training_image.yaml
+        ↓
+containers/training/Dockerfile
+        ↓
+Training image pushed to Artifact Registry
+        ↓
+fraud-training:<git-sha>
+        ↓
+Compile training_pipeline.py
+        ↓
+training_pipeline.yaml
+        ↓
+Submit Vertex AI PipelineJob
+        ↓
+Build training dataset
+        ↓
+run_custom_training.py
+        ↓
+Vertex Custom Job
+        ↓
+training/train.py
+        ↓
+model.joblib saved to GCS
+        ↓
+run_model_evaluation.py
+        ↓
+training/evaluate.py
+        ↓
+Evaluation quality gate
+        ↓
+If passed
+        ↓
+run_model_registration.py
+        ↓
+training/register_model.py
+        ↓
+Vertex AI Model Registry
+
+Next step in .txt
+
+Connect GitHub to Cloud Build
+Cloud Build
+→ Repositories
+→ 2nd gen
+→ Create host connection
+→ GitHub
+→ Authorize GitHub
+→ Link your fraud-batch-ml repository
+
+
+
+Cloud Build
+→ Triggers
+→ Create trigger
+
+Configure it as:
+Name:
+build-fraud-training-image
+
+Event:
+Push to a branch
+
+Repository:
+fraud-batch-ml
+
+Branch:
+^main$
+
+Configuration:
+Cloud Build configuration file
+
+Location:
+cloudbuild/build_training_image.yaml
+
+Vertex AI Pipeline
+        ↓
+run_custom_training
+        ↓
+Vertex AI creates a managed Custom Job
+        ↓
+Pull training image from Artifact Registry
+        ↓
+Start n1-standard-4 VM
+        ↓
+Run python -m training.train
+        ↓
+Read TRAIN and VALIDATION data from BigQuery
+        ↓
+Train the sklearn pipeline
+        ↓
+Write model artifacts to GCS
+        ↓
+Return training metrics to the pipeline
+
+
+--------------------------------------------------------------------
+
+
+DAILY BATCH PREDICTION
+
+  Today's Orders
+          |
+          v
+  create_features.py
+          |
+          v
+  prepare_model_input.py
+          |
+          v
+  Vertex Batch Prediction
+          |
+          v
+  normalize_predictions.py
+          |
+          v
+  create_decisions.py
+
+create_decisions
+        ↓
+publish_alerts
+        ↓
+write_pipeline_run
+        ↓
+monitor pipeline
+        ↓
+schedule daily execution
+
+publish_alerts.py
+This component:
+
+Reads REVIEW and DECLINE decisions from BigQuery.
+Publishes one Pub/Sub message per flagged transaction.
+Returns the number of alerts published.
+
+write_pipeline_run.py
+This is pipeline metadata.
+It records one row per pipeline execution, not one row per fraud transaction.
+Write it to a BigQuery table for logging.
+
+compile_batch_prediction_pipeline
+This file turns the pipeline into a YAML specification that Vertex AI Pipelines can execute.
+
+batch_prediction_pipeline.py
+        ↓
+KFP Compiler
+        ↓
+batch_prediction_pipeline.yaml
+        ↓
+Vertex AI PipelineJob
+
+batch_prediction.py
+This is the submission script.
+It does not redefine or compile the pipeline.
+It submits batch_prediction_pipeline.yaml to Vertex AI as a PipelineJob.
+
+1. pipeline.py
+          ↓
+Defines the workflow (DAG)
+
+2. compile_batch_prediction_pipeline.py
+          ↓
+Compiles the workflow into YAML
+
+3. batch_prediction.py
+          ↓
+Submits the compiled YAML to Vertex AI
+
+Every day at 2 AM
+Cloud Scheduler
+        ↓
+Cloud Run / Cloud Function
+        ↓
+batch_prediction.py
+
+Cloud Scheduler: Decides when the process starts
+Cloud Run: Receives the request and runs your Python submission code
+
+Create the Cloud Scheduler job
+
+gcloud scheduler jobs create http fraud-daily-batch-prediction \
+  --location="europe-west2" \
+  --schedule="0 2 * * *" \
+  --time-zone="Europe/London" \
+  --uri="https://fraud-batch-trigger-abc123.europe-west2.run.app/run" \
+  --http-method="POST" \
+  --headers="Content-Type=application/json" \
+  --message-body='{}' \
+  --oidc-service-account-email="fraud-batch-scheduler@PROJECT_ID.iam.gserviceaccount.com" \
+  --oidc-token-audience="https://fraud-batch-trigger-abc123.europe-west2.run.app"
+
+Deploy the Cloud Run trigger
+
+python -m pipeline.compile_batch_prediction_pipeline
+|
+pipeline/compiled/batch_prediction_pipeline.yaml
+|
+Build the Cloud Run container
+gcloud builds submit \
+  --tag="europe-west2-docker.pkg.dev/PROJECT_ID/fraud-ml/fraud-batch-trigger:latest" \
+  --file="scheduler_service/Dockerfile"
+  |
+  Deploy the container to Cloud Run
+  gcloud run deploy fraud-batch-trigger \
+  --image="europe-west2-docker.pkg.dev/PROJECT_ID/fraud-ml/fraud-batch-trigger:latest" \
+  --region="europe-west2" \
+  --service-account="fraud-batch-trigger@PROJECT_ID.iam.gserviceaccount.com" \
+  --no-allow-unauthenticated
+
+Execution flow
+
+02:00 Europe/London
+        ↓
+Cloud Scheduler
+        ↓ OIDC-authenticated POST /run
+Cloud Run
+        ↓
+submit_batch_prediction()
+        ↓
+Vertex AI PipelineJob.submit()
+        ↓
+Cloud Run returns HTTP 202
+        ↓
+Vertex AI executes independently
+        ↓
+resolve_batch_date
+        ↓
+create_features
+        ↓
+validate_features
+        ↓
+prepare_model_input
+        ↓
+batch prediction
+        ↓
+normalize_predictions
+        ↓
+create_decisions
+        ↓
+publish_alerts
+        ↓
+write_pipeline_run
+
+====================================================================
+
+
+Step 1: Terraform (infrastructure/01_providers.tf)
+
+Uses the Google Cloud provider.
+Stores infrastructure state in a GCS bucket.
+Uses your specified project and region.
+
+
+Step 2: Variables (infrastructure/02_variables.tf)
+
+Declares the inputs the configuration expects:
+project_id and region for the Google Cloud project.
+bq_location for the BigQuery datasets.
+pipeline_bucket_name and model_bucket_name for the GCS buckets.
+
+
+Step 3: Variable values
+(infrastructure/environments/dev.tfvars,
+ infrastructure/environments/staging.tfvars,
+ infrastructure/environments/prod.tfvars)
+
+Supplies the actual variable values per environment.
+Replace the placeholders with your real project IDs and bucket
+names. Select one at apply time with -var-file, e.g.
+  terraform apply -var-file=environments/dev.tfvars
+
+
+Step 4: Infrastructure (infrastructure/03_main.tf)
+
+Enables the required Google Cloud APIs (Vertex AI, BigQuery,
+Storage, Pub/Sub, Cloud Scheduler, IAM, Artifact Registry,
+Logging, Monitoring).
+Creates two GCS buckets (pipeline artifacts and model artifacts)
+with versioning; the pipeline bucket deletes objects after 90 days.
+Creates the commerce and fraud_batch BigQuery datasets.
+Creates the fraud-alerts Pub/Sub topic and a subscription.
+Creates two service accounts (pipeline and scheduler) and grants
+their IAM roles, including letting the scheduler impersonate the
+pipeline service account.
+
+This provisions:
+- Required GCP APIs
+- Two BigQuery datasets
+- Pipeline artifact bucket
+- Model artifact bucket
+- Fraud Pub/Sub topic
+- Fraud Pub/Sub subscription
+- Pipeline service account
+- Scheduler service account
+- IAM permissions
+
+
+Step 5: Artifact Registry
+(infrastructure/04_artifact_registry.tf)
+
+Creates the Docker repository that Cloud Build uses for
+images (e.g. training and pipeline component images).
+Terraform provisions the Artifact Registry repository, while
+Docker and Cloud Build subsequently push images into it.
+Cleanup policies delete untagged images after 30 days and
+keep the 20 most recent versions.
+
+
+Step 6: Outputs (infrastructure/05_outputs.tf)
+
+Exposes the created resources for use by later steps:
+- pipeline_service_account and scheduler_service_account emails
+- pipeline_bucket and model_bucket URLs
+- fraud_alert_topic name
+
+
+Deploy the infrastructure:
+
+cd infrastructure
+
+terraform fmt -recursive
+terraform init
+terraform validate
+
+terraform plan \
+  -var-file="environments/dev.tfvars"
+
+terraform apply \
+  -var-file="environments/dev.tfvars"
+
+
+Step 7: BigQuery tables (sql/)
+
+Creates the BigQuery tables the pipeline reads and writes.
+Replace the PROJECT_ID / dataset placeholders before running.
+
+- 06_create_source_table.sql
+    commerce.orders source table. Partitioned by
+    DATE(order_timestamp), clustered by customer_id,
+    billing_country, shipping_country.
+    This creates the source orders table used to demonstrate
+    the batch prediction workflow. In a real system this table
+    may already exist and come from your transaction platform,
+    warehouse, or ingestion pipeline.
+- 07_create_feature_table.sql
+    batch_features. Contains the model features plus
+    operational identifiers (pipeline_run_id,
+    feature_schema_version) for lineage. Partitioned by
+    batch_date, clustered by order_id, customer_id,
+    feature_schema_version.
+    The model-input table (submitted to Vertex AI Batch
+    Prediction) contains only the exact feature columns the
+    model expects, without the operational identifiers.
+- 08_create_prediction_tables.sql
+    normalized_predictions (cleaned, typed probabilities with
+    model + schema lineage). Clustered by order_id,
+    model_version.
+    The raw Vertex AI output table is not created here: Vertex
+    Batch Prediction generates its own output table, which the
+    normalisation component reads before writing into
+    normalized_predictions.
+- 09_create_decision_table.sql
+    fraud_decisions. Stores the business decision produced from
+    the fraud probability:
+        APPROVE
+        REVIEW
+        DECLINE
+    Records the thresholds used, model + decision_rule_version
+    lineage, and pipeline_run_id. Clustered by decision,
+    order_id, model_version.
+- 10_create_pipeline_runs_table.sql
+    fraud_batch.pipeline_runs (run log for monitoring).
+- 11_create_data_quality_table.sql
+    fraud_batch.data_quality (validation check results).
+
+Run one, e.g.:
+
+bq query \
+  --use_legacy_sql=false \
+  --location=europe-west2 \
+  < sql/06_create_source_table.sql
+
+
+Step 8: Training
+(training/20_build_training_dataset.py, training/21_train.py)
+
+Two-stage training workflow:
+- 20_build_training_dataset.py builds the labelled, time-split
+  fraud_training_dataset in BigQuery (TRAIN/VALIDATION/TEST).
+- 21_train.py reads the TRAIN and VALIDATION splits and trains a
+  scikit-learn LogisticRegression pipeline.
+
+The model is a logistic regression. It is a strong production
+baseline for fraud classification because it:
+- Produces fraud probabilities.
+- Is fast to train.
+- Is easy to interpret.
+- Supports class weighting for imbalanced fraud data.
+- Works naturally with numerical and categorical features.
+
+The saved pipeline (model.joblib) bundles all preprocessing:
+
+  model.joblib
+  |-- numerical imputation
+  |-- numerical scaling
+  |-- categorical imputation
+  |-- one-hot encoding
+  +-- logistic regression
+
+Artifacts written to the model directory (local or GCS):
+
+  gs://your-training-bucket/model/
+  |-- model.joblib
+  |-- metrics.json
+  |-- metadata.json
+  +-- schema.json
+
+In a mature production system, training would normally be its own
+Vertex AI training pipeline with experiment tracking and model
+validation.
+
+Install dependencies and run training:
+
+pip install -r training/07requirements.txt
+
+python -m training.build_training_dataset \
+  --project-id=YOUR_PROJECT_ID \
+  --source-dataset=commerce \
+  --output-dataset=fraud_batch \
+  --training-start-date=2026-01-01 \
+  --training-end-date=2026-07-01
+
+python -m training.train \
+  --project-id=YOUR_PROJECT_ID \
+  --dataset-name=fraud_batch \
+  --model-dir=gs://YOUR_MODEL_BUCKET/model/v1
+
+
+Step 9: Project dependencies (09_requirements.txt)
+
+Top-level dependencies for the pipeline and its components:
+google-cloud-aiplatform, google-cloud-bigquery,
+google-cloud-pubsub, google-cloud-storage, kfp, and pytest.
+
+Install them:
+
+pip install -r requirements.txt
+
+
+Step 10: Component container image
+(containers/pipeline-components/)
+
+Builds the base image the KFP components run in, so packages
+are baked in at build time rather than pip-installed on every
+run. The image bundles pipeline/components/ (as an importable
+pipeline.components package) and runs as a non-root user.
+Cloud Build builds it and pushes it to the Artifact Registry
+repository created in Step 5.
+
+One Docker image is built for all the components (not the full
+pipeline) - a single image shared by every component so their
+dependencies stay consistent across the pipeline.
+
+This Docker image is only for your custom pipeline components,
+not for the entire pipeline.
+
+Build and push from the batch root (the Dockerfile COPYs both
+containers/pipeline-components/requirements.txt and
+pipeline/components/, so the build context is the batch root).
+
+Because the Dockerfile is not at the context root, build it
+locally and push:
+
+docker build \
+  -f containers/pipeline-components/Dockerfile \
+  -t europe-west2-docker.pkg.dev/YOUR_PROJECT_ID/\
+fraud-batch-ml/pipeline-components:latest \
+  .
+
+docker push europe-west2-docker.pkg.dev/YOUR_PROJECT_ID/\
+fraud-batch-ml/pipeline-components:latest
+
+(Or run the equivalent docker build step from a
+cloudbuild.yaml via `gcloud builds submit --config`.)
+
+
+Step 11: Resolve batch date
+(pipeline/_components/10_resolve_batch_date.py)
+
+Resolves ""/"RUNTIME_DATE" to yesterday (UTC), or validates a
+supplied ISO date. Returns the date every later step processes.
+
+
+Step 12: Create features
+(pipeline/_components/11_create_features.py)
+
+Reads orders for the batch date and writes engineered features
+into batch_features, stamped with pipeline_run_id and schema
+version. Returns the feature table URI and row count.
+
+
+Step 13: Validate features
+(pipeline/_components/12_validate_features.py)
+
+Runs completeness and range checks on this run's feature rows.
+Fails the pipeline on any critical issue, otherwise returns a
+JSON validation report.
+
+  create_features
+        |
+        v
+  validate_features
+        |-- passed -> prepare_model_input
+        +-- failed -> pipeline stops
+
+
+Step 14: Prepare model input
+(pipeline/_components/13_prepare_model_input.py)
+
+Builds the model_input table holding only the exact feature
+columns (plus order_id) the model expects. Returns the bq://
+URI passed to Vertex AI Batch Prediction.
+
+
+Step 15: Normalize predictions
+(pipeline/_components/14_normalize_predictions.py)
+
+Reads Vertex AI's generated output table and writes typed rows
+into normalized_predictions with model and schema lineage.
+Returns the table and row count.
+
+
+Step 16: Create decisions
+(pipeline/_components/15_create_decisions.py)
+
+Converts model probabilities into business decisions and
+writes fraud_decisions with the thresholds and model/rule
+lineage used. Returns the table and decision count.
+
+  Low risk     -> APPROVE
+  Medium risk  -> REVIEW
+  High risk    -> REJECT
+
+Decision thresholds (defaults):
+  Probability below 0.60          -> APPROVE
+  Probability from 0.60 to <0.85  -> REVIEW
+  Probability 0.85 or higher      -> REJECT
+
+
+Step 17: Pipeline definition
+(pipeline/16_pipeline.py)
+
+Wires the components into a single Vertex AI (KFP) pipeline:
+
+  resolve_batch_date
+          |
+          v
+  create_features
+          |
+          v
+  validate_features
+          |
+          v
+  prepare_model_input
+          |
+          v
+  +-------------------------------------+
+  |     Vertex AI Batch Prediction      |  <- The model runs here
+  |                                     |
+  | Reads: batch_model_input            |
+  | Loads: deployed model               |
+  | Produces: prediction output table   |
+  +-------------------------------------+
+          |
+          v
+  normalize_predictions
+          |
+          v
+  create_decisions
+          ↓
+publish_alerts---Create Pub/Sub message(TOPICS- REVIEW/ DECLINE)
+          ↓
+write_pipeline_run
+
+This is the exact section that runs the registered model:
+
+  batch_prediction_task = ModelBatchPredictOp(
+      project=project_id,
+      location=region,
+      model=model_resource_name,
+      bigquery_source_input_uri=prepare_input_task.output,
+      instances_format="bigquery",
+      predictions_format="bigquery",
+      bigquery_destination_output_uri=f"bq://{project_id}",
+  )
+
+
+Step 18: Compile the pipeline
+(pipeline/17_compile_pipeline.py)
+
+The Python pipeline definition is converted into a JSON
+pipeline specification, which will be submitted to Vertex AI:
+
+  Python pipeline code
+          |
+          v
+  KFP compiler
+          |
+          v
+  fraud_pipeline.json
+
+Run it (creates the compiled spec under build/ for Vertex AI):
+
+python -m pipeline.compile_pipeline \
+  --output build/17_fraud_batch_prediction_pipeline.yaml
+
+  build/
+  └── 17_fraud_batch_prediction_pipeline.yaml
+
+The output can be JSON or YAML - the KFP compiler picks the
+format from the file extension (.json or .yaml). Both are
+valid for Vertex AI.
+
+The pipeline compiles into a YAML file which is then read by
+Vertex AI.
+
+Vertex AI reads this spec to understand:
+- components
+- execution order
+- inputs
+- outputs
+- dependencies
+- containers
+- runtime settings
+
+End-to-end flow:
+
+  pipeline.py
+          |
+          v
+  compile_pipeline.py
+          |
+          v
+  fraud_pipeline.json
+          |
+          v
+  Vertex AI Pipelines
+          |
+          +--------------+
+          v              v
+  Component A      Component B
+  (Docker)         (Docker)
+          v              v
+  BigQuery      Vertex Batch Prediction
+
+
+Step 19: Deploy the pipeline
+(deployment/17_deploy_pipeline.py)
+
+Submits the compiled YAML to Vertex AI and creates one new
+pipeline execution, running under the pipeline service account.
+Each time you run this script, Vertex AI creates a new
+PipelineJob; the YAML itself is reused rather than regenerated.
+Vertex AI accepts a local YAML path, a GCS URI, an Artifact
+Registry URI, or an HTTPS URI as the pipeline template.
+
+It validates the inputs (template path, gs:// pipeline root,
+bq:// output URI, service-account email, thresholds, replica
+counts), builds a unique job ID (also used as pipeline_run_id),
+and can optionally --wait for the run to finish.
+
+Where each artifact lives:
+  Pipeline YAML          -> local build folder
+  Component Docker image -> Artifact Registry
+  Pipeline artifacts     -> GCS pipeline root
+  Input/output data      -> BigQuery
+  Registered ML model    -> Vertex AI Model Registry
+
+Training artifacts:
+  Training container (Docker image)       -> Artifact Registry
+  Trained model (weights + metadata)      -> Vertex AI Model
+                                             Registry
+
+How it works:
+- The pipeline YAML is created locally and submitted to
+  Vertex AI.
+- Artifact Registry stores the Docker images for the pipeline
+  components.
+- Vertex AI Model Registry stores the registered model metadata
+  and versions, which reference the trained model artifacts
+  (typically stored in GCS).
+- When a batch prediction runs, Vertex AI reads the pipeline
+  YAML, orchestrates the pipeline, pulls the required component
+  Docker images from Artifact Registry, loads the registered
+  model from the Model Registry, processes the input data, and
+  writes the predictions to BigQuery.
+
+Run it:
+
+python -m deployment.deploy_pipeline \
+  --project-id=YOUR_PROJECT_ID \
+  --location=europe-west2 \
+  --template-path=build/fraud_batch_prediction_pipeline.yaml \
+  --pipeline-root=gs://YOUR_PIPELINE_BUCKET/pipeline-root \
+  --service-account=fraud-pipeline-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com \
+  --source-dataset=commerce \
+  --output-dataset=fraud_batch \
+  --model-resource-name=projects/PROJECT_NUMBER/locations/europe-west2/models/MODEL_ID \
+  --batch-prediction-output-uri=bq://YOUR_PROJECT_ID.fraud_batch
+
+Vertex AI creates one pipeline run:
+
+  Pipeline YAML
+      |
+      v
+  PipelineJob submitted
+      |
+      v
+  Vertex creates pipeline run
+      |
+      v
+  Each component runs in order
+
+
+Step 20: Create or update the schedule
+(deployment/18_create_or_update_schedule.py)
+
+Every night, this script tells Vertex AI:
+"Run this pipeline every day at 2 AM."
+
+What it does:
+- Initialize Vertex AI.
+- Point to the compiled YAML.
+- Create a schedule.
+- If the schedule already exists, update it.
+- Don't create duplicates.
+
+Details:
+- Cron: "CRON_TZ=Europe/London 0 2 * * *" (daily at 02:00).
+- max_concurrent_run_count = 1 (no overlapping runs).
+- Runs under the scheduler/pipeline service account.
+- batch_date is resolved at runtime rather than hardcoded.
+- --replace-existing (default) deletes a schedule with the same
+  display name before recreating it, since schedule.update()
+  only changes cron/concurrency, not the template or parameters.
+
+The schedule is created once. Every scheduled time, Vertex AI
+creates a new pipeline run automatically. An active schedule
+keeps creating runs according to its cron expression until it
+is paused, deleted, reaches its end time, or reaches its
+maximum run count.
+
+Run it:
+
+python -m deployment.create_or_update_schedule \
+  --project-id=YOUR_PROJECT_ID \
+  --location=europe-west2 \
+  --template-path=build/fraud_batch_prediction_pipeline.yaml \
+  --pipeline-root=gs://YOUR_PIPELINE_BUCKET/pipeline-root \
+  --service-account=fraud-scheduler-sa@YOUR_PROJECT_ID.iam.gserviceaccount.com \
+  --source-dataset=commerce \
+  --output-dataset=fraud_batch \
+  --model-resource-name=projects/PROJECT_NUMBER/locations/europe-west2/models/MODEL_ID \
+  --batch-prediction-output-uri=bq://YOUR_PROJECT_ID.fraud_batch
+
+
+Step 21: Tests (tests/18_test_validation.py)
+
+Unit-tests the feature validation logic in isolation.
+- collect_validation_errors takes the row-level check counts
+  and returns a list of human-readable error messages.
+- The same logic backs validate_batch_features, so the rules
+  can be tested without touching BigQuery.
+
+Run the tests:
+
+pytest -v
+
+
+Step 22: Makefile
+
+Convenience targets that wrap the commands above:
+- install         install requirements.txt
+- test            run pytest
+- terraform-init  / terraform-plan / terraform-apply
+- compile         compile the pipeline to YAML
+- submit          submit a PipelineJob to Vertex AI
+- all             test, compile, then submit
+
+Override the defaults on the command line, e.g.:
+
+make submit PROJECT_ID=my-project PIPELINE_BUCKET=gs://my-bucket
+
+
+Step 23: Evaluate the model (training/evaluate.py)
+
+Part of the training workflow. Scores the freshly trained model
+on the held-out TEST split from fraud_training_dataset and
+computes metrics (ROC-AUC, precision/recall, etc.).
+Gates registration: if metrics fall below the agreed
+thresholds, the model is not promoted.
+
+
+Step 24: Register the model (training/register_model.py)
+
+Part of the training workflow. Uploads the validated model
+artifact to the Vertex AI Model Registry as a new version,
+recording lineage (training dataset, feature schema version,
+evaluation metrics) so batch prediction can reference it by
+model_resource_name.
+
+
+
+
+
+
